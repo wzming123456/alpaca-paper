@@ -1,0 +1,10 @@
+.local/
+.venv/
+__pycache__/
+*.py[cod]
+.env
+.env-*
+alpaca_paper_report.json
+alpaca_paper_summary.html
+alpaca_paper_progress.json
+alpaca_paper.lock
