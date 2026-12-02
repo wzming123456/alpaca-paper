@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title Alpaca Paper Trading
+title Alpaca Paper Trading v1.1.0
 
 where python >nul 2>nul
 if not errorlevel 1 (
@@ -29,7 +29,7 @@ if not exist "%~dp0alpaca_paper_task.py" (
     exit /b 1
 )
 echo.
-echo Alpaca Paper Trading
+echo Alpaca Paper Trading v1.1.0
 echo [1] Run or resume 100 filled Paper orders and export report
 echo     When stocks are closed, the program checks for tradable crypto first.
 echo [2] Read account, trade history, PnL, and 10 prices only

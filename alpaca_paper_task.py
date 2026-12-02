@@ -16,7 +16,10 @@ from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
+from alpaca_streams import Stream, StreamDisconnected, order_update
 
+
+VERSION = "1.1.0"
 PAPER = "https://paper-api.alpaca.markets"
 DATA = "https://data.alpaca.markets"
 SYMBOLS = "SPY,QQQ,AAPL,MSFT,NVDA,AMZN,GOOGL,META,TSLA,AMD".split(",")
@@ -175,7 +178,45 @@ def order_quantity(api, state, plan, side):
     raise RuntimeError(f"{symbol}: 本次买入后可卖数量不足最小下单量，已暂停。")
 
 
-def complete_orders(api, state):
+def lookup_order(api, client_id):
+    try:
+        return api.request("/v2/orders:by_client_order_id", params={"client_order_id": client_id})
+    except HTTPFailure as exc:
+        if exc.status == 404:
+            return None
+        raise
+
+
+def finished(order):
+    return order is not None and order["status"] in TERMINAL.union({"filled"})
+
+
+def wait_for_order(api, updates, client_id, order):
+    deadline = time.monotonic() + 90
+    reconnected = False
+    while not finished(order) and time.monotonic() < deadline:
+        try:
+            for message in updates.receive(min(15, deadline - time.monotonic())):
+                event_order = order_update(message)
+                if event_order and event_order["client_order_id"] == client_id and finished(event_order):
+                    return event_order
+        except StreamDisconnected:
+            updates.close()
+            if reconnected:
+                break
+            reconnected = True
+            print("订单流中断，正在重连并核对订单状态。", flush=True)
+            try:
+                updates.connect()
+            except StreamDisconnected:
+                break
+            order = lookup_order(api, client_id)
+    if finished(order):
+        return order
+    return lookup_order(api, client_id)
+
+
+def complete_orders(api, state, updates):
     plan = state.get("plan", STOCK_PLAN)
     symbol = plan["symbol"]
     while len(state["orders"]) < COUNT:
@@ -184,42 +225,32 @@ def complete_orders(api, state):
         client_id = f"paper100-{state['run_id']}-{index + 1:03d}"
         if state["pending"] is None:
             qty = order_quantity(api, state, plan, side)
+            updates.connect()
             state["pending"] = client_id
             state["pending_qty"] = qty
             write_json(STATE, state)
             try:
-                api.request("/v2/orders", body={
+                order = api.request("/v2/orders", body={
                     "symbol": symbol, "qty": qty, "side": side, "type": "market",
                     "time_in_force": plan["time_in_force"], "client_order_id": client_id,
                 })
             except RuntimeError as exc:
                 print(f"{exc}. Checking order {client_id} before proceeding.", flush=True)
+                order = lookup_order(api, client_id)
         elif state["pending"] != client_id:
             raise RuntimeError("Saved progress does not match the pending order.")
         else:
             qty = state.get("pending_qty", STOCK_PLAN["qty"])
-
-        deadline = time.monotonic() + 90
-        while True:
-            try:
-                order = api.request("/v2/orders:by_client_order_id", params={"client_order_id": client_id})
-            except HTTPFailure as exc:
-                if exc.status != 404:
-                    raise
-                if time.monotonic() >= deadline:
-                    raise RuntimeError(f"Could not confirm order {client_id}. Check Paper dashboard before continuing.") from None
-                time.sleep(2)
-                continue
-            status = order["status"]
-            if status == "filled":
-                if (order["client_order_id"] != client_id
-                        or order["symbol"].replace("/", "") != symbol.replace("/", "")
-                        or order["side"] != side or Decimal(order["filled_qty"]) != Decimal(qty)):
-                    raise RuntimeError(f"Unexpected fill details for {client_id}.")
-                break
-            if status in TERMINAL or time.monotonic() >= deadline:
-                raise RuntimeError(f"Order {client_id} is {status}. Check it before sending more orders.")
-            time.sleep(2)
+            updates.connect()
+            order = lookup_order(api, client_id)
+        order = wait_for_order(api, updates, client_id, order)
+        status = order["status"] if order else "unconfirmed"
+        if status != "filled":
+            raise RuntimeError(f"Order {client_id} is {status}. Check it before sending more orders.")
+        if (order["client_order_id"] != client_id
+                or order["symbol"].replace("/", "") != symbol.replace("/", "")
+                or order["side"] != side or Decimal(order["filled_qty"]) != Decimal(qty)):
+            raise RuntimeError(f"Unexpected fill details for {client_id}.")
 
         fields = ("id", "client_order_id", "symbol", "side", "status",
                   "filled_qty", "filled_avg_price", "filled_at")
@@ -368,7 +399,8 @@ def run(api, mode, account):
                 positions = api.request("/v2/positions")
                 if any(p["symbol"] == "SPY" and p["side"] == "short" for p in positions):
                     raise RuntimeError("The account already holds a short SPY position.")
-            complete_orders(api, state)
+            with Stream(api) as updates:
+                complete_orders(api, state, updates)
         except RuntimeError as exc:
             trade_error = str(exc)
     return export_report(api, state, trade_error)
@@ -459,9 +491,13 @@ def positive_decimal(value):
     return format(Decimal(value), "f")
 
 
+def read_symbols(prompt, default):
+    raw = input(prompt).strip()
+    return list(dict.fromkeys(symbol_code(value) for value in re.split(r"[,，\s]+", raw) if value)) or default
+
+
 def console_prices(api):
-    raw = input("标的代码，用逗号或空格分隔，直接回车查看默认 10 个标的：").strip()
-    symbols = list(dict.fromkeys(symbol_code(value) for value in re.split(r"[,，\s]+", raw) if value)) or SYMBOLS
+    symbols = read_symbols("标的代码，用逗号或空格分隔，直接回车查看默认 10 个标的：", SYMBOLS)
     for crypto in (False, True):
         selected = [symbol for symbol in symbols if ("/" in symbol) == crypto]
         if not selected:
@@ -515,12 +551,42 @@ def show_orders(orders):
               f" | 均价 {order.get('filled_avg_price') or '-'} | 客户端订单号 {order['client_order_id']}")
 
 
+def console_watch(api, symbols=None):
+    with Stream(api, symbols) as stream:
+        try:
+            stream.connect()
+            topic = "、".join(symbols) if symbols else "Paper 订单更新"
+            print(f"已订阅 {topic}。等待新事件，按 Ctrl+C 返回菜单。", flush=True)
+            while True:
+                try:
+                    messages = stream.receive(15)
+                except StreamDisconnected:
+                    stream.close()
+                    print("连接中断，正在重新订阅。", flush=True)
+                    time.sleep(2)
+                    stream.connect()
+                    if not symbols:
+                        print("断线后用 REST 核对最近 10 笔订单：")
+                        show_orders(api.request("/v2/orders", params={"status": "all", "limit": 10, "direction": "desc"}))
+                    continue
+                for message in messages:
+                    if symbols and message.get("T") == "t":
+                        print(f"{beijing_time(message['t'])} {message['S']:<10} 成交价 {message['p']} | 数量 {message['s']}", flush=True)
+                    elif not symbols:
+                        order = order_update(message)
+                        if order:
+                            print(f"事件 {message['data']['event']}", flush=True)
+                            show_orders([order])
+        except KeyboardInterrupt:
+            print("\n已关闭订阅。")
+
+
 def console():
     api, _ = authenticate(save=True)
     while True:
-        print("\n=== Alpaca Paper 控制台 ===")
+        print(f"\n=== Alpaca Paper 控制台 v{VERSION} ===")
         print("[1] 账户与持仓  [2] 下单  [3] 查看价格  [4] 成交历史")
-        print("[5] 查询订单  [6] 更换密钥  [0] 退出")
+        print("[5] 查询订单  [6] 更换密钥  [7] 实时行情  [8] 订单推送  [0] 退出")
         try:
             action = input("请选择：").strip()
             if action == "0":
@@ -541,6 +607,13 @@ def console():
                     show_orders(api.request("/v2/orders", params={"status": "all", "limit": 10, "direction": "desc"}))
             elif action == "6":
                 api, _ = authenticate(save=True, replace=True)
+            elif action == "7":
+                symbols = read_symbols("实时标的（同次选择美股或币对，默认 BTC/USD）：", ["BTC/USD"])
+                if any("/" in symbol for symbol in symbols) and not all("/" in symbol for symbol in symbols):
+                    raise ValueError("美股和加密货币使用两个行情源，请分开订阅。")
+                console_watch(api, symbols)
+            elif action == "8":
+                console_watch(api)
             else:
                 print("请选择菜单中的数字。")
         except (RuntimeError, ValueError, OSError) as exc:
@@ -549,6 +622,7 @@ def console():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     parser.add_argument("mode", choices=("report", "trade", "saved", "console"), help="console opens the interactive Paper menu")
     mode = parser.parse_args().mode
     if mode == "saved":
