@@ -19,7 +19,7 @@ from uuid import uuid4
 from alpaca_streams import Stream, StreamDisconnected, order_update
 
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 PAPER = "https://paper-api.alpaca.markets"
 DATA = "https://data.alpaca.markets"
 SYMBOLS = "SPY,QQQ,AAPL,MSFT,NVDA,AMZN,GOOGL,META,TSLA,AMD".split(",")
@@ -551,12 +551,74 @@ def show_orders(orders):
               f" | 均价 {order.get('filled_avg_price') or '-'} | 客户端订单号 {order['client_order_id']}")
 
 
-def console_watch(api, symbols=None):
-    with Stream(api, symbols) as stream:
+def show_market_watch(symbols, trades, quotes, status):
+    now = datetime.now(CHINA_TIME).strftime("%H:%M:%S")
+    for symbol in symbols:
+        trade = trades.get(symbol)
+        quote = quotes.get(symbol)
+        price = (f"{trade['p']}（{trade['source']} {beijing_time(trade['t'])}）"
+                 if trade else "等待成交数据")
+        bid_ask = (f"买一 {quote['bp']} / 卖一 {quote['ap']}（WS {beijing_time(quote['t'])}）"
+                   if quote else "等待买卖报价")
+        print(f"{now} | {symbol} | 成交价 {price} | {bid_ask} | {status}", flush=True)
+
+
+def watch_market(api, symbols):
+    trades = {}
+    quotes = {}
+    print("正在读取初始价格，随后连接 WebSocket。按 Ctrl+C 返回菜单。", flush=True)
+    try:
+        for row in latest_prices(api, symbols, crypto="/" in symbols[0]):
+            trades[row["symbol"]] = {"p": row["price_usd"], "t": row["trade_time"], "source": "REST"}
+    except RuntimeError as exc:
+        print(f"初始价格查询失败，继续尝试订阅：{exc}", flush=True)
+    except KeyboardInterrupt:
+        print("\n已取消行情查询。")
+        return
+    show_market_watch(symbols, trades, quotes, "连接中")
+
+    try:
+        with Stream(api, symbols) as stream:
+            retry_delay = 2
+            while True:
+                try:
+                    stream.connect()
+                    print("已订阅成交及买卖报价。", flush=True)
+                    next_display = time.monotonic()
+                    received_update = False
+                    while True:
+                        now = time.monotonic()
+                        if now >= next_display:
+                            status = "已连接" if received_update else "已连接，等待本次订阅首条行情"
+                            show_market_watch(symbols, trades, quotes, status)
+                            next_display = now + 2
+                        for message in stream.receive(next_display - now):
+                            symbol = message.get("S")
+                            if symbol not in symbols:
+                                continue
+                            if message.get("T") == "t":
+                                trades[symbol] = {**message, "source": "WS"}
+                                received_update = True
+                            elif message.get("T") == "q":
+                                quotes[symbol] = message
+                                received_update = True
+                        stream.check_heartbeat()
+                        if received_update:
+                            retry_delay = 2
+                except StreamDisconnected as exc:
+                    stream.close()
+                    show_market_watch(symbols, trades, quotes, f"{exc} {retry_delay} 秒后重连")
+                    time.sleep(retry_delay)
+                    retry_delay = min(retry_delay * 2, 30)
+    except KeyboardInterrupt:
+        print("\n已关闭行情订阅。")
+
+
+def watch_orders(api):
+    with Stream(api) as stream:
         try:
             stream.connect()
-            topic = "、".join(symbols) if symbols else "Paper 订单更新"
-            print(f"已订阅 {topic}。等待新事件，按 Ctrl+C 返回菜单。", flush=True)
+            print("已订阅 Paper 订单更新。等待新事件，按 Ctrl+C 返回菜单。", flush=True)
             while True:
                 try:
                     messages = stream.receive(15)
@@ -565,18 +627,14 @@ def console_watch(api, symbols=None):
                     print("连接中断，正在重新订阅。", flush=True)
                     time.sleep(2)
                     stream.connect()
-                    if not symbols:
-                        print("断线后用 REST 核对最近 10 笔订单：")
-                        show_orders(api.request("/v2/orders", params={"status": "all", "limit": 10, "direction": "desc"}))
+                    print("断线后用 REST 核对最近 10 笔订单：")
+                    show_orders(api.request("/v2/orders", params={"status": "all", "limit": 10, "direction": "desc"}))
                     continue
                 for message in messages:
-                    if symbols and message.get("T") == "t":
-                        print(f"{beijing_time(message['t'])} {message['S']:<10} 成交价 {message['p']} | 数量 {message['s']}", flush=True)
-                    elif not symbols:
-                        order = order_update(message)
-                        if order:
-                            print(f"事件 {message['data']['event']}", flush=True)
-                            show_orders([order])
+                    order = order_update(message)
+                    if order:
+                        print(f"事件 {message['data']['event']}", flush=True)
+                        show_orders([order])
         except KeyboardInterrupt:
             print("\n已关闭订阅。")
 
@@ -611,9 +669,9 @@ def console():
                 symbols = read_symbols("实时标的（同次选择美股或币对，默认 BTC/USD）：", ["BTC/USD"])
                 if any("/" in symbol for symbol in symbols) and not all("/" in symbol for symbol in symbols):
                     raise ValueError("美股和加密货币使用两个行情源，请分开订阅。")
-                console_watch(api, symbols)
+                watch_market(api, symbols)
             elif action == "8":
-                console_watch(api)
+                watch_orders(api)
             else:
                 print("请选择菜单中的数字。")
         except (RuntimeError, ValueError, OSError) as exc:
