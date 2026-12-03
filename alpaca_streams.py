@@ -1,4 +1,4 @@
-"""Alpaca WebSocket subscriptions for Paper orders and market trades."""
+"""Alpaca WebSocket subscriptions for Paper orders and market data."""
 
 import json
 import time
@@ -23,6 +23,8 @@ class Stream:
         self.api = api
         self.symbols = symbols
         self.socket = None
+        self.last_frame_at = None
+        self.ping_sent_at = None
         self.url = PAPER_ORDERS if symbols is None else (CRYPTO_TRADES if "/" in symbols[0] else STOCK_TRADES)
 
     def __enter__(self):
@@ -35,6 +37,8 @@ class Stream:
         if self.socket is not None:
             self.socket.shutdown()
             self.socket = None
+        self.last_frame_at = None
+        self.ping_sent_at = None
 
     def _send(self, payload):
         self.socket.send(json.dumps(payload))
@@ -42,13 +46,17 @@ class Stream:
     def receive(self, timeout):
         self.socket.settimeout(max(0.01, timeout))
         try:
-            frame = self.socket.recv()
+            opcode, frame = self.socket.recv_data(control_frame=True)
         except self.websocket.WebSocketTimeoutException:
             return []
         except (self.websocket.WebSocketException, OSError):
             raise StreamDisconnected("WebSocket 连接已断开。") from None
-        if not frame:
+        if opcode == self.websocket.ABNF.OPCODE_CLOSE:
             raise StreamDisconnected("WebSocket 已关闭。")
+        self.last_frame_at = time.monotonic()
+        self.ping_sent_at = None
+        if opcode in (self.websocket.ABNF.OPCODE_PING, self.websocket.ABNF.OPCODE_PONG):
+            return []
         try:
             decoded = json.loads(frame, parse_float=str)
         except (ValueError, UnicodeError):
@@ -57,10 +65,26 @@ class Stream:
         for message in messages:
             if message.get("T") == "error":
                 code = message.get("code")
+                if self.symbols and code in (407, 500):
+                    raise StreamDisconnected(f"行情 WebSocket 暂时中断（代码 {code}）。")
                 raise RuntimeError(f"行情 WebSocket 拒绝请求（代码 {code}）。")
             if message.get("stream") == "authorization" and message.get("data", {}).get("status") == "unauthorized":
                 raise RuntimeError("Paper WebSocket 认证失败。")
         return messages
+
+    def check_heartbeat(self):
+        now = time.monotonic()
+        if self.ping_sent_at is not None:
+            if now - self.ping_sent_at >= 10:
+                raise StreamDisconnected("行情 WebSocket 心跳超时。")
+            return
+        if now - self.last_frame_at < 20:
+            return
+        try:
+            self.socket.ping()
+        except (self.websocket.WebSocketException, OSError):
+            raise StreamDisconnected("行情 WebSocket 心跳发送失败。") from None
+        self.ping_sent_at = now
 
     def _expect(self, predicate):
         deadline = time.monotonic() + 10
@@ -83,8 +107,9 @@ class Stream:
                 self._expect(lambda m: m.get("stream") == "listening" and "trade_updates" in m["data"].get("streams", []))
             else:
                 self._expect(lambda m: m.get("T") == "success" and m.get("msg") == "authenticated")
-                self._send({"action": "subscribe", "trades": self.symbols})
-                self._expect(lambda m: m.get("T") == "subscription" and set(self.symbols) <= set(m.get("trades", [])))
+                self._send({"action": "subscribe", "trades": self.symbols, "quotes": self.symbols})
+                self._expect(lambda m: m.get("T") == "subscription" and all(
+                    set(self.symbols) <= set(m.get(channel, [])) for channel in ("trades", "quotes")))
         except (self.websocket.WebSocketException, OSError):
             self.close()
             raise StreamDisconnected("无法连接 Alpaca WebSocket。") from None

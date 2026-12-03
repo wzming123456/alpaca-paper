@@ -2,7 +2,7 @@
 
 Alpaca 模拟盘命令行程序。支持查账户、持仓、盈亏、成交历史和行情快照，提交市价单或限价单，以及执行 100 笔全额成交的模拟交易练习。程序仅向 Paper Trading 地址提交订单。
 
-## 运行 v1.1.0
+## 运行 v1.1.1
 
 需要 Python 3.8 或更新版本。在项目目录安装依赖并启动：
 
@@ -22,11 +22,11 @@ Windows 可以将命令里的 `python3` 换成 `python`。安装依赖后也可�
 | --- | --- |
 | 账户、持仓、成交历史、订单查询和行情快照 | REST GET |
 | 提交手动订单或批次订单 | REST POST |
-| 控制台 `7` 实时成交行情 | WebSocket，美股 IEX 或加密货币 Alpaca US |
+| 控制台 `7` 实时行情 | REST 初始成交价，随后订阅 WebSocket 成交与买卖报价，美股 IEX 或加密货币 Alpaca US |
 | 控制台 `8` 订单状态事件 | Paper WebSocket 的 `trade_updates` |
 | 批量任务等待订单成交 | 优先处理 WebSocket 事件；续跑、断线或超时后用 REST 核对订单 |
 
-实时行情演示可在控制台按 `7` 并直接回车，订阅 `BTC/USD`。按 `Ctrl+C` 返回菜单。订单推送在订阅完成后接收该账户的新事件，可用另一个终端或 Alpaca Paper 面板提交一笔手动模拟单来观察。
+实时行情演示可在控制台按 `7` 并直接回车，订阅 `BTC/USD`。界面每两秒显示最新已知数据、数据时间和连接状态。有新成交或报价时，相应的价格和时间才会更新。断线时会自动重新订阅。按 `Ctrl+C` 返回菜单。订单推送在订阅完成后接收该账户的新事件，可用另一个终端或 Alpaca Paper 面板提交一笔手动模拟单来观察。
 
 ## 从 GitHub 部署到 Linux 服务器
 
@@ -35,7 +35,7 @@ Windows 可以将命令里的 `python3` 换成 `python`。安装依赖后也可�
 ```sh
 git clone REPO_URL alpaca-paper
 cd alpaca-paper
-git switch --detach v1.1.0
+git switch --detach v1.1.1
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python alpaca_paper_task.py --version
